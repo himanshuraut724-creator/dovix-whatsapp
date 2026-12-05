@@ -1,8 +1,8 @@
 import pino from "pino";
 import { config } from "./config";
 import { db } from "./db";
-import { getSession, sendText } from "./sessions";
-import { notifyCrm } from "./webhook";
+import { getSession, getSessionMaybe, sendText } from "./sessions";
+import { ADMIN_CLIENT_ID, notifyClient } from "./webhook";
 
 const log = pino({ level: process.env.LOG_LEVEL || "info" });
 
@@ -32,15 +32,17 @@ async function tick() {
       if (claimed.changes === 0) continue;
 
       const base = { session_id: m.session_id, message_id: m.id, phone: m.phone, text: m.text };
+      // The owning client gets the result, so look its id up first (the session may be gone).
+      const clientId = getSessionMaybe(m.session_id)?.clientId ?? ADMIN_CLIENT_ID;
       try {
         const waId = await sendText(getSession(m.session_id), m.phone, m.text);
         db.run("UPDATE messages SET status = 'sent', wa_message_id = ?, error = NULL WHERE id = ?", [waId, m.id]);
-        await notifyCrm("message.sent", { ...base, wa_message_id: waId });
+        await notifyClient(clientId, "message.sent", { ...base, wa_message_id: waId });
       } catch (err) {
         const message = (err as Error).message;
         log.warn({ message: m.id, err: message }, "scheduled message failed");
         db.run("UPDATE messages SET status = 'failed', error = ? WHERE id = ?", [message, m.id]);
-        await notifyCrm("message.failed", { ...base, error: message });
+        await notifyClient(clientId, "message.failed", { ...base, error: message });
       }
     }
   } finally {

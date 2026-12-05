@@ -1,4 +1,4 @@
-{
+﻿{
   "name": "dovix-whatsapp",
   "version": "0.1.0",
   "private": true,
@@ -7,7 +7,8 @@
   "scripts": {
     "dev": "bun --watch src/index.ts",
     "start": "bun src/index.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "7.0.0-rc14",
@@ -21,3 +22,4 @@
     "typescript": "^5.6.0"
   }
 }
+

@@ -13,15 +13,20 @@ import QRCode from "qrcode";
 import { config } from "./config";
 import { db } from "./db";
 import { ApiError } from "./errors";
-import { notifyCrm } from "./webhook";
+import { notifyClient } from "./webhook";
 
 const log = pino({ level: process.env.LOG_LEVEL || "info" });
 const baileysLog = pino({ level: "silent" });
 
 export type SessionStatus = "connecting" | "qr" | "connected" | "closed" | "logged_out";
 
+/** Who is calling the API: a client (company) or the admin (sees every session). */
+export type ClientScope = { id: string; admin: boolean };
+
 export type Session = {
   id: string;
+  /** The client that owns this session. Its events go to that client's webhook. */
+  clientId: string;
   sock?: ReturnType<typeof makeWASocket>;
   status: SessionStatus;
   qr: string | null;
@@ -44,9 +49,10 @@ function setDbStatus(id: string, status: SessionStatus | "unlinked") {
   db.run("UPDATE sessions SET status = ? WHERE id = ?", [status, id]);
 }
 
-function newSession(id: string): Session {
+function newSession(id: string, clientId: string): Session {
   return {
     id,
+    clientId,
     status: "connecting",
     qr: null,
     phone: "",
@@ -82,31 +88,38 @@ export async function qrImage(s: Session): Promise<string | null> {
   return s.status === "qr" && s.qr ? QRCode.toDataURL(s.qr) : null;
 }
 
-export function getSession(id: string): Session {
+export function getSessionMaybe(id: string): Session | undefined {
+  return sessions.get(id);
+}
+
+/** A session by id. A client only finds its own sessions: other ids look exactly like missing ones. */
+export function getSession(id: string, client?: ClientScope): Session {
   const s = sessions.get(id);
-  if (!s) throw new ApiError(404, "session not found");
+  if (!s || (client && !client.admin && s.clientId !== client.id)) {
+    throw new ApiError(404, "session not found: this phone is not linked to the WhatsApp service any more");
+  }
   return s;
 }
 
-export function listSessions() {
-  return [...sessions.values()].map(publicSession);
+export function listSessions(client?: ClientScope) {
+  return [...sessions.values()].filter((s) => !client || client.admin || s.clientId === client.id).map(publicSession);
 }
 
 /** Starts linking a new phone, or reconnects an existing session. Returns right away; poll for the QR/status. */
-export async function startSession(id: string, label = ""): Promise<Session> {
+export async function startSession(id: string, clientId: string, label = ""): Promise<Session> {
   const existing = sessions.get(id);
   if (existing && (existing.status === "connecting" || existing.status === "qr" || existing.status === "connected")) {
     return existing;
   }
-  const s = existing ?? newSession(id);
+  const s = existing ?? newSession(id, clientId);
   s.stopped = false;
   s.retries = 0;
   s.status = "connecting";
   sessions.set(id, s);
   db.run(
-    "INSERT INTO sessions (id, label, status, created_at) VALUES (?, ?, 'connecting', ?) " +
+    "INSERT INTO sessions (id, client_id, label, status, created_at) VALUES (?, ?, ?, 'connecting', ?) " +
       "ON CONFLICT(id) DO UPDATE SET status = 'connecting'",
-    [id, label, Date.now()],
+    [id, clientId, label, Date.now()],
   );
   await open(s);
   return s;
@@ -163,6 +176,7 @@ async function open(s: Session) {
         s.status = "logged_out";
         setDbStatus(s.id, "logged_out");
         fs.rmSync(sessionDir(s.id), { recursive: true, force: true });
+        void notifyClient(s.clientId, "session.logged_out", { session_id: s.id });
         return;
       }
 
@@ -217,7 +231,7 @@ async function onIncoming(s: Session, m: WAMessage) {
     .get(s.id, phone, text, waId, Date.now()) as { id: number } | null;
   if (!row) return; // duplicate of a message we already have
 
-  await notifyCrm("message.received", {
+  await notifyClient(s.clientId, "message.received", {
     session_id: s.id,
     message_id: row.id,
     phone,
@@ -251,8 +265,8 @@ export function sendText(s: Session, to: string, text: string): Promise<string |
 }
 
 /** Unlinks the phone from this service and deletes its saved login. */
-export async function unlinkSession(id: string) {
-  const s = getSession(id);
+export async function unlinkSession(id: string, client?: ClientScope) {
+  const s = getSession(id, client);
   s.stopped = true;
   try {
     await s.sock?.logout();
@@ -268,14 +282,14 @@ export async function unlinkSession(id: string) {
 /** On startup, reconnect every session that was linked before the service restarted. */
 export async function restoreSessions() {
   const rows = db
-    .query("SELECT id FROM sessions WHERE status IN ('connected', 'connecting', 'qr')")
-    .all() as { id: string }[];
-  for (const { id } of rows) {
+    .query("SELECT id, client_id FROM sessions WHERE status IN ('connected', 'connecting', 'qr')")
+    .all() as { id: string; client_id: string }[];
+  for (const { id, client_id } of rows) {
     if (!fs.existsSync(sessionDir(id))) {
       setDbStatus(id, "closed");
       continue;
     }
-    const s = newSession(id);
+    const s = newSession(id, client_id);
     sessions.set(id, s);
     try {
       await open(s);

@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { Elysia, t } from "elysia";
+import { authenticate, clientRoutes } from "./clients";
 import { config } from "./config";
 import { db, type MessageRow } from "./db";
 import { ApiError } from "./errors";
@@ -18,45 +19,32 @@ import {
 
 const MAX_TEXT = 4096;
 
-function tokenMatches(given: string | null): boolean {
-  if (!given) return false;
-  const a = Buffer.from(given);
-  const b = Buffer.from(config.token);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
-
 const sessionParams = t.Object({ id: t.String({ maxLength: 64 }) });
 const messageParams = t.Object({ msgId: t.String({ maxLength: 20, pattern: "^[0-9]+$" }) });
 
 const api = new Elysia({ prefix: "/v1" })
-  .onBeforeHandle(({ request, set }) => {
-    const bearer = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? null;
-    const given = bearer ?? request.headers.get("x-service-token");
-    if (!tokenMatches(given)) {
-      set.status = 401;
-      return { error: "unauthorized" };
-    }
-  })
+  // Every session route knows who is calling. A client sees only its own sessions.
+  .derive(({ request }) => ({ client: authenticate(request) }))
 
   // ---- Scan / link -------------------------------------------------------
 
   /** Start linking a new phone. Then poll GET /v1/sessions/:id for the QR. */
   .post(
     "/sessions",
-    async ({ body }) => {
-      const s = await startSession(crypto.randomUUID(), body?.label ?? "");
+    async ({ client, body }) => {
+      const s = await startSession(crypto.randomUUID(), client.id, body?.label ?? "");
       return publicSession(s);
     },
     { body: t.Optional(t.Object({ label: t.Optional(t.String({ maxLength: 100 })) })) },
   )
 
-  .get("/sessions", () => listSessions())
+  .get("/sessions", ({ client }) => listSessions(client))
 
   /** Status plus the QR (text and PNG data URL) while waiting for a scan. */
   .get(
     "/sessions/:id",
-    async ({ params }) => {
-      const s = getSession(params.id);
+    async ({ client, params }) => {
+      const s = getSession(params.id, client);
       return { ...publicSession(s), qr_image: await qrImage(s) };
     },
     { params: sessionParams },
@@ -65,9 +53,9 @@ const api = new Elysia({ prefix: "/v1" })
   /** Try linking again after the QR expired (status "closed"). */
   .post(
     "/sessions/:id/relink",
-    async ({ params }) => {
-      getSession(params.id);
-      return publicSession(await startSession(params.id));
+    async ({ client, params }) => {
+      getSession(params.id, client);
+      return publicSession(await startSession(params.id, client.id));
     },
     { params: sessionParams },
   )
@@ -75,8 +63,8 @@ const api = new Elysia({ prefix: "/v1" })
   /** Unlink the phone and delete its saved login. */
   .delete(
     "/sessions/:id",
-    async ({ params }) => {
-      await unlinkSession(params.id);
+    async ({ client, params }) => {
+      await unlinkSession(params.id, client);
       return { ok: true };
     },
     { params: sessionParams },
@@ -86,8 +74,8 @@ const api = new Elysia({ prefix: "/v1" })
 
   .post(
     "/sessions/:id/messages",
-    async ({ params, body }) => {
-      const s = getSession(params.id);
+    async ({ client, params, body }) => {
+      const s = getSession(params.id, client);
       const phone = normalizePhone(body.to);
       const waId = await sendText(s, phone, body.text);
       const row = db
@@ -111,8 +99,8 @@ const api = new Elysia({ prefix: "/v1" })
 
   .post(
     "/sessions/:id/scheduled-messages",
-    ({ params, body }) => {
-      getSession(params.id);
+    ({ client, params, body }) => {
+      getSession(params.id, client);
       const phone = normalizePhone(body.to);
       const when = Date.parse(body.send_at);
       if (Number.isNaN(when)) throw new ApiError(400, "send_at must be an ISO date, e.g. 2026-12-10T10:30:00+05:30");
@@ -138,8 +126,8 @@ const api = new Elysia({ prefix: "/v1" })
 
   .get(
     "/sessions/:id/scheduled-messages",
-    ({ params }) => {
-      getSession(params.id);
+    ({ client, params }) => {
+      getSession(params.id, client);
       return db
         .query("SELECT * FROM messages WHERE session_id = ? AND status = 'scheduled' ORDER BY scheduled_for")
         .all(params.id);
@@ -147,11 +135,14 @@ const api = new Elysia({ prefix: "/v1" })
     { params: sessionParams },
   )
 
-  /** Cancel a scheduled message. Only works before it is sent. */
+  /** Cancel a scheduled message. Only works before it is sent, and only for the owning client. */
   .delete(
     "/scheduled-messages/:msgId",
-    ({ params }) => {
+    ({ client, params }) => {
       const id = Number(params.msgId);
+      const message = db.query("SELECT session_id FROM messages WHERE id = ?").get(id) as { session_id: string } | null;
+      if (!message) throw new ApiError(409, "message is not scheduled (already sent, cancelled or not found)");
+      getSession(message.session_id, client); // another client's message looks missing
       const result = db.run("UPDATE messages SET status = 'cancelled' WHERE id = ? AND status = 'scheduled'", [id]);
       if (result.changes === 0) throw new ApiError(409, "message is not scheduled (already sent, cancelled or not found)");
       return { ok: true };
@@ -164,8 +155,8 @@ const api = new Elysia({ prefix: "/v1" })
   /** Messages for a session, newest first. Filter by ?phone=, page with ?before=<id>. */
   .get(
     "/sessions/:id/messages",
-    ({ params, query }) => {
-      getSession(params.id);
+    ({ client, params, query }) => {
+      getSession(params.id, client);
       const phone = query.phone ? normalizePhone(query.phone) : null;
       const before = query.before ? Number(query.before) : null;
       const limit = Math.min(Math.max(Number(query.limit) || 50, 1), 200);
@@ -189,7 +180,6 @@ const api = new Elysia({ prefix: "/v1" })
 
 const app = new Elysia()
   .get("/health", () => ({ ok: true, sessions: listSessions().length }))
-  .use(api)
   .onError(({ error, set }) => {
     if (error instanceof ApiError) {
       set.status = error.status;
@@ -206,7 +196,9 @@ const app = new Elysia()
     console.error(error);
     set.status = 500;
     return { error: "internal error" };
-  });
+  })
+  .use(clientRoutes)
+  .use(api);
 
 await restoreSessions();
 startScheduler();
