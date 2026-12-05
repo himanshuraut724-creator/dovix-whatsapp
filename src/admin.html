@@ -169,6 +169,7 @@
       var box = document.createElement("div");
       box.className = "actions";
       box.appendChild(button("New key", "", function () { rotate(c); }));
+      box.appendChild(button("Edit", "", function () { edit(c); }));
       box.appendChild(button("Set limit", "", function () { setLimit(c); }));
       box.appendChild(c.status === "active"
         ? button("Disable", "danger", function () { setStatus(c, "disabled"); })
@@ -184,6 +185,24 @@
       try {
         var r = await api("POST", "/v1/clients/" + encodeURIComponent(c.id) + "/rotate");
         showKey("New key for " + c.name, r.token);
+        load();
+      } catch (e) { alert(e.message); }
+    }
+
+    /** Edits name, webhook URL, webhook secret and limit. Leave the secret blank to keep the saved one. */
+    async function edit(c) {
+      var name = prompt("Company name:", c.name);
+      if (name === null) return;
+      var url = prompt("Webhook URL (where events are sent):", c.webhook_url || "");
+      if (url === null) return;
+      var secret = prompt("Webhook secret (leave blank to keep the saved one):", "");
+      if (secret === null) return;
+      var limit = prompt("Requests per minute:", String(c.rate_limit_per_minute));
+      if (limit === null) return;
+      var body = { name: name.trim(), webhook_url: url.trim(), rate_limit_per_minute: Number(limit) };
+      if (secret.trim()) body.webhook_secret = secret.trim();
+      try {
+        await api("PATCH", "/v1/clients/" + encodeURIComponent(c.id), body);
         load();
       } catch (e) { alert(e.message); }
     }
