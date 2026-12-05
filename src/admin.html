@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dovix WhatsApp · Companies</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #f6f7f9; color: #1d2330; }
+    header { background: #1d2330; color: #fff; padding: 14px 20px; font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
+    main { max-width: 1000px; margin: 20px auto; padding: 0 16px; display: flex; flex-direction: column; gap: 16px; }
+    .card { background: #fff; border: 1px solid #dde1e7; border-radius: 12px; padding: 16px 18px; }
+    h2 { margin: 0 0 4px; font-size: 16px; }
+    p.muted { margin: 0 0 12px; color: #667085; font-size: 13px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    label { display: flex; flex-direction: column; font-size: 13px; gap: 4px; }
+    input { padding: 8px 10px; border: 1px solid #c9ced6; border-radius: 8px; font-size: 14px; }
+    button { padding: 7px 12px; border-radius: 8px; border: 1px solid #c9ced6; background: #fff; cursor: pointer; font-size: 13px; }
+    button.primary { background: #1d6fe0; color: #fff; border-color: #1d6fe0; }
+    button.danger { color: #b42318; border-color: #f0b4ae; }
+    button:disabled { opacity: .5; cursor: default; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid #eef0f3; vertical-align: top; }
+    th { color: #667085; font-weight: 500; }
+    .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+    .key { font-family: ui-monospace, monospace; background: #f2f4f7; padding: 10px; border-radius: 8px; word-break: break-all; margin: 8px 0; }
+    .ok { color: #067647; } .err { color: #b42318; }
+    .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; }
+    .active { background: #ecfdf3; color: #067647; } .disabled { background: #fef3f2; color: #b42318; }
+    .hidden { display: none !important; }
+    .stack { display: flex; flex-direction: column; gap: 16px; }
+  </style>
+</head>
+<body>
+  <header>
+    <span>Dovix WhatsApp · Companies</span>
+    <button id="signout" class="hidden">Sign out</button>
+  </header>
+
+  <main>
+    <!-- Sign in with the admin token (WA_SERVICE_TOKEN) -->
+    <section id="login" class="card">
+      <h2>Sign in</h2>
+      <p class="muted">Enter the admin token set on this service. It is kept only in this browser tab.</p>
+      <div class="grid" style="grid-template-columns: 1fr auto;">
+        <input id="token" type="password" placeholder="Admin token" autocomplete="off" />
+        <button id="signin" class="primary">Sign in</button>
+      </div>
+      <p id="loginError" class="err"></p>
+    </section>
+
+    <div id="app" class="stack hidden">
+      <!-- The one-time key box -->
+      <section id="keyBox" class="card hidden" style="border-color:#1d6fe0;">
+        <h2 id="keyTitle"></h2>
+        <p class="muted">Copy this key now and send it to the company. It is not stored here and will not be shown again.</p>
+        <div id="keyValue" class="key"></div>
+        <button id="copyKey">Copy key</button>
+        <button id="hideKey">I have copied it</button>
+      </section>
+
+      <!-- Add a company -->
+      <section class="card">
+        <h2>Add a company</h2>
+        <p class="muted">Each company gets one key. They use it to link their WhatsApp numbers through this service.</p>
+        <form id="createForm" class="grid">
+          <label>Company name<input name="name" required minlength="2" maxlength="100" placeholder="TCS" /></label>
+          <label>Requests per minute<input name="rate" type="number" min="1" max="10000" value="60" /></label>
+          <label>Webhook URL (optional)<input name="webhook_url" placeholder="https://crm.example.com/webhooks/whatsapp" /></label>
+          <label>Webhook secret (optional)<input name="webhook_secret" type="password" /></label>
+          <div style="grid-column: 1 / -1; display:flex; justify-content:space-between; align-items:center;">
+            <span id="createMsg" class="muted"></span>
+            <button class="primary" type="submit">Add company and make key</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Companies -->
+      <section class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <h2>Companies</h2>
+          <button id="reload">Refresh</button>
+        </div>
+        <p id="listMsg" class="muted"></p>
+        <table>
+          <thead>
+            <tr><th>Company</th><th>Key</th><th>Status</th><th>Limit / min</th><th>Last used</th><th>Actions</th></tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    var $ = function (id) { return document.getElementById(id); };
+    var token = sessionStorage.getItem("waAdminToken") || "";
+
+    function setMsg(el, text, ok) { el.textContent = text || ""; el.className = ok ? "ok" : "err"; }
+
+    async function api(method, path, body) {
+      var res = await fetch(path, {
+        method: method,
+        headers: { "authorization": "Bearer " + token, "content-type": "application/json" },
+        body: body ? JSON.stringify(body) : undefined
+      });
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) {
+        var err = new Error(data.error || ("Request failed (" + res.status + ")"));
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    }
+
+    function showKey(title, key) {
+      $("keyTitle").textContent = title;
+      $("keyValue").textContent = key;
+      $("keyBox").classList.remove("hidden");
+      $("keyBox").scrollIntoView({ behavior: "smooth" });
+    }
+
+    function showSignedIn(yes) {
+      $("login").classList.toggle("hidden", yes);
+      $("app").classList.toggle("hidden", !yes);
+      $("signout").classList.toggle("hidden", !yes);
+    }
+
+    function cell(text) { var td = document.createElement("td"); td.textContent = text; return td; }
+    function button(label, cls, onClick) {
+      var b = document.createElement("button");
+      b.textContent = label;
+      if (cls) b.className = cls;
+      b.addEventListener("click", onClick);
+      return b;
+    }
+
+    async function load() {
+      setMsg($("listMsg"), "Loading…", true);
+      try {
+        var clients = await api("GET", "/v1/clients");
+        setMsg($("listMsg"), clients.length ? "" : "No companies yet. Add one above.", true);
+        var rows = $("rows");
+        rows.textContent = "";
+        clients.forEach(function (c) { rows.appendChild(row(c)); });
+      } catch (e) {
+        if (e.status === 401 || e.status === 403) return signOut("Token not accepted.");
+        setMsg($("listMsg"), e.message, false);
+      }
+    }
+
+    function row(c) {
+      var tr = document.createElement("tr");
+      var name = cell(c.name);
+      if (c.webhook_url) name.appendChild(document.createElement("br")), name.appendChild(Object.assign(document.createElement("small"), { textContent: c.webhook_url }));
+      tr.appendChild(name);
+      tr.appendChild(cell(c.key_prefix ? c.key_prefix + "…" : "No key"));
+
+      var status = document.createElement("td");
+      var badge = document.createElement("span");
+      badge.className = "badge " + c.status;
+      badge.textContent = c.status;
+      status.appendChild(badge);
+      tr.appendChild(status);
+
+      tr.appendChild(cell(String(c.rate_limit_per_minute)));
+      tr.appendChild(cell(c.last_used_at ? new Date(c.last_used_at).toLocaleString() : "Never"));
+
+      var actions = document.createElement("td");
+      var box = document.createElement("div");
+      box.className = "actions";
+      box.appendChild(button("New key", "", function () { rotate(c); }));
+      box.appendChild(button("Set limit", "", function () { setLimit(c); }));
+      box.appendChild(c.status === "active"
+        ? button("Disable", "danger", function () { setStatus(c, "disabled"); })
+        : button("Enable", "", function () { setStatus(c, "active"); }));
+      box.appendChild(button("Delete", "danger", function () { remove(c); }));
+      actions.appendChild(box);
+      tr.appendChild(actions);
+      return tr;
+    }
+
+    async function rotate(c) {
+      if (!confirm("Make a new key for " + c.name + "? The old key stops working at once.")) return;
+      try {
+        var r = await api("POST", "/v1/clients/" + encodeURIComponent(c.id) + "/rotate");
+        showKey("New key for " + c.name, r.token);
+        load();
+      } catch (e) { alert(e.message); }
+    }
+
+    async function setLimit(c) {
+      var value = prompt("Requests per minute for " + c.name + ":", String(c.rate_limit_per_minute));
+      if (value === null) return;
+      try {
+        await api("PATCH", "/v1/clients/" + encodeURIComponent(c.id), { rate_limit_per_minute: Number(value) });
+        load();
+      } catch (e) { alert(e.message); }
+    }
+
+    async function setStatus(c, status) {
+      var verb = status === "disabled" ? "Disable" : "Enable";
+      if (!confirm(verb + " " + c.name + "? " + (status === "disabled" ? "All its keys stop working until enabled again." : ""))) return;
+      try {
+        await api("PATCH", "/v1/clients/" + encodeURIComponent(c.id), { status: status });
+        load();
+      } catch (e) { alert(e.message); }
+    }
+
+    async function remove(c) {
+      if (!confirm("Delete " + c.name + "? Its key stops working. Its phones stay linked until someone unlinks them.")) return;
+      try {
+        await api("DELETE", "/v1/clients/" + encodeURIComponent(c.id));
+        load();
+      } catch (e) { alert(e.message); }
+    }
+
+    $("signin").addEventListener("click", async function () {
+      token = $("token").value.trim();
+      try {
+        await api("GET", "/v1/clients");
+        sessionStorage.setItem("waAdminToken", token);
+        $("loginError").textContent = "";
+        showSignedIn(true);
+        load();
+      } catch (e) {
+        token = "";
+        $("loginError").textContent = e.status === 401 || e.status === 403 ? "That token is not the admin token." : e.message;
+      }
+    });
+
+    function signOut(message) {
+      token = "";
+      sessionStorage.removeItem("waAdminToken");
+      $("loginError").textContent = message || "";
+      showSignedIn(false);
+    }
+    $("signout").addEventListener("click", function () { signOut(""); });
+
+    $("createForm").addEventListener("submit", async function (event) {
+      event.preventDefault();
+      var f = event.target;
+      var body = {
+        name: f.name.value.trim(),
+        rate_limit_per_minute: Number(f.rate.value) || 60,
+        webhook_url: f.webhook_url.value.trim(),
+        webhook_secret: f.webhook_secret.value.trim()
+      };
+      try {
+        var created = await api("POST", "/v1/clients", body);
+        setMsg($("createMsg"), created.name + " added.", true);
+        f.reset();
+        f.rate.value = "60";
+        showKey("Key for " + created.name, created.token);
+        load();
+      } catch (e) { setMsg($("createMsg"), e.message, false); }
+    });
+
+    $("copyKey").addEventListener("click", function () {
+      navigator.clipboard.writeText($("keyValue").textContent);
+    });
+    $("hideKey").addEventListener("click", function () {
+      $("keyValue").textContent = "";
+      $("keyBox").classList.add("hidden");
+    });
+    $("reload").addEventListener("click", load);
+
+    if (token) { showSignedIn(true); load(); } else { showSignedIn(false); }
+  </script>
+</body>
+</html>

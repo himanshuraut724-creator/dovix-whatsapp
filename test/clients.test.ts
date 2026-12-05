@@ -53,6 +53,15 @@ afterAll(async () => {
   }
 });
 
+describe("company key screen", () => {
+  test("/admin serves the HTML screen without needing a token", async () => {
+    const res = await fetch(`http://127.0.0.1:${PORT}/admin`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    expect(await res.text()).toContain("Add a company");
+  });
+});
+
 describe("client keys", () => {
   test("admin creates a client and gets a key once; the key then works", async () => {
     const created = await call("POST", `${BASE}/clients`, ADMIN, { name: "Acme Co", rate_limit_per_minute: 1000 });

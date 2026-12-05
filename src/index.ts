@@ -178,8 +178,12 @@ const api = new Elysia({ prefix: "/v1" })
     },
   );
 
+/** The company key screen: open /admin in a browser and sign in with the admin token. */
+const adminHtml = await Bun.file(new URL("./admin.html", import.meta.url)).text();
+
 const app = new Elysia()
   .get("/health", () => ({ ok: true, sessions: listSessions().length }))
+  .get("/admin", () => new Response(adminHtml, { headers: { "content-type": "text/html; charset=utf-8" } }))
   .onError(({ error, set }) => {
     if (error instanceof ApiError) {
       set.status = error.status;
