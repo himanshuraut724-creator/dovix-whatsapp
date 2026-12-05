@@ -1,6 +1,8 @@
-import path from "node:path";
-
 const token = process.env.WA_SERVICE_TOKEN || "";
+const databaseUrl = process.env.DATABASE_URL || "";
+if (!databaseUrl) {
+  throw new Error("DATABASE_URL is required (the Supabase Postgres connection string)");
+}
 if (!token) {
   throw new Error("WA_SERVICE_TOKEN is required");
 }
@@ -12,7 +14,8 @@ export const config = {
   port: Number(process.env.PORT || 3000),
   host: process.env.WA_HOST || "0.0.0.0",
   token,
-  dataDir: path.resolve(process.env.WA_DATA_DIR || "data"),
+  /** Postgres (Supabase). Clients, keys, sessions, messages and WhatsApp logins are all stored here. */
+  databaseUrl,
   crmWebhookUrl: process.env.CRM_WEBHOOK_URL || "",
   crmWebhookSecret: process.env.CRM_WEBHOOK_SECRET || "",
   /** Random pause range between two sends from the same phone. */

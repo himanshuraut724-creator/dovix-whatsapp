@@ -1,92 +1,73 @@
-import { Database } from "bun:sqlite";
-import fs from "node:fs";
-import path from "node:path";
+import { SQL } from "bun";
 import { config } from "./config";
 
-fs.mkdirSync(config.dataDir, { recursive: true });
-
-export const db = new Database(path.join(config.dataDir, "app.db"));
-db.run("PRAGMA journal_mode = WAL");
-
 /**
- * API clients (companies). Each client gets its own key (only its hash is stored) and sees only
- * its own sessions. The env token WA_SERVICE_TOKEN is the admin: it sees everything.
+ * Postgres (Supabase). Tables are prefixed wa_ so they never clash with other tables in the same project.
+ * Times are epoch milliseconds stored as double precision, so they come back as plain JS numbers.
  */
-db.run(`
-  CREATE TABLE IF NOT EXISTS clients (
-    id             TEXT PRIMARY KEY,
-    name           TEXT NOT NULL,
-    token_hash     TEXT NOT NULL UNIQUE,
-    webhook_url    TEXT NOT NULL DEFAULT '',
-    webhook_secret TEXT NOT NULL DEFAULT '',
-    created_at     INTEGER NOT NULL
-  )
-`);
+export const sql = new SQL({ url: config.databaseUrl, max: 5 });
 
-/** Keys are separate rows, so a client can have several over time (rotate) and each can be revoked. */
-db.run(`
-  CREATE TABLE IF NOT EXISTS client_keys (
-    id           TEXT PRIMARY KEY,
-    client_id    TEXT NOT NULL,
-    prefix       TEXT NOT NULL,
-    token_hash   TEXT NOT NULL UNIQUE,
-    created_at   INTEGER NOT NULL,
-    revoked_at   INTEGER,
-    last_used_at INTEGER
-  )
-`);
-const clientColumns = db.query("PRAGMA table_info(clients)").all() as { name: string }[];
-if (!clientColumns.some((c) => c.name === "status")) {
-  db.run("ALTER TABLE clients ADD COLUMN status TEXT NOT NULL DEFAULT 'active'");
-}
-if (!clientColumns.some((c) => c.name === "rate_limit")) {
-  db.run("ALTER TABLE clients ADD COLUMN rate_limit INTEGER NOT NULL DEFAULT 60");
-}
-// Clients created before key history existed keep their key: copy it over once.
-db.run(
-  "INSERT INTO client_keys (id, client_id, prefix, token_hash, created_at) " +
-    "SELECT 'legacy-' || id, id, 'legacy', token_hash, created_at FROM clients " +
-    "WHERE NOT EXISTS (SELECT 1 FROM client_keys k WHERE k.client_id = clients.id)",
-);
+export async function migrate() {
+  await sql`
+    CREATE TABLE IF NOT EXISTS wa_clients (
+      id             TEXT PRIMARY KEY,
+      name           TEXT NOT NULL,
+      webhook_url    TEXT NOT NULL DEFAULT '',
+      webhook_secret TEXT NOT NULL DEFAULT '',
+      status         TEXT NOT NULL DEFAULT 'active',
+      rate_limit     INTEGER NOT NULL DEFAULT 60,
+      created_at     DOUBLE PRECISION NOT NULL
+    )`;
 
-db.run(`
-  CREATE TABLE IF NOT EXISTS sessions (
-    id         TEXT PRIMARY KEY,
-    client_id  TEXT NOT NULL DEFAULT 'admin',
-    label      TEXT NOT NULL DEFAULT '',
-    phone      TEXT NOT NULL DEFAULT '',
-    status     TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-  )
-`);
-// Databases created before clients existed get the column added once.
-const sessionColumns = db.query("PRAGMA table_info(sessions)").all() as { name: string }[];
-if (!sessionColumns.some((c) => c.name === "client_id")) {
-  db.run("ALTER TABLE sessions ADD COLUMN client_id TEXT NOT NULL DEFAULT 'admin'");
-}
+  // Keys are separate rows: a client can rotate, and only the hash of each key is stored.
+  await sql`
+    CREATE TABLE IF NOT EXISTS wa_client_keys (
+      id           TEXT PRIMARY KEY,
+      client_id    TEXT NOT NULL,
+      prefix       TEXT NOT NULL,
+      token_hash   TEXT NOT NULL UNIQUE,
+      created_at   DOUBLE PRECISION NOT NULL,
+      revoked_at   DOUBLE PRECISION,
+      last_used_at DOUBLE PRECISION
+    )`;
 
-/**
- * direction: in | out
- * status:    received (incoming) | scheduled | sending | sent | failed | cancelled
- * phone:     the other party, digits only
- */
-db.run(`
-  CREATE TABLE IF NOT EXISTS messages (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id      TEXT NOT NULL,
-    direction       TEXT NOT NULL,
-    phone           TEXT NOT NULL,
-    text            TEXT NOT NULL,
-    status          TEXT NOT NULL,
-    wa_message_id   TEXT,
-    scheduled_for   INTEGER,
-    error           TEXT,
-    created_at      INTEGER NOT NULL,
-    UNIQUE (session_id, wa_message_id)
-  )
-`);
-db.run("CREATE INDEX IF NOT EXISTS idx_messages_due ON messages (status, scheduled_for)");
-db.run("CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages (session_id, phone, id)");
+  await sql`
+    CREATE TABLE IF NOT EXISTS wa_sessions (
+      id         TEXT PRIMARY KEY,
+      client_id  TEXT NOT NULL DEFAULT 'admin',
+      label      TEXT NOT NULL DEFAULT '',
+      phone      TEXT NOT NULL DEFAULT '',
+      status     TEXT NOT NULL,
+      created_at DOUBLE PRECISION NOT NULL
+    )`;
+
+  // direction: in | out. status: received | scheduled | sending | sent | failed | cancelled.
+  await sql`
+    CREATE TABLE IF NOT EXISTS wa_messages (
+      id              INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+      session_id      TEXT NOT NULL,
+      direction       TEXT NOT NULL,
+      phone           TEXT NOT NULL,
+      text            TEXT NOT NULL,
+      status          TEXT NOT NULL,
+      wa_message_id   TEXT,
+      scheduled_for   DOUBLE PRECISION,
+      error           TEXT,
+      created_at      DOUBLE PRECISION NOT NULL,
+      UNIQUE (session_id, wa_message_id)
+    )`;
+  await sql`CREATE INDEX IF NOT EXISTS wa_messages_due ON wa_messages (status, scheduled_for)`;
+  await sql`CREATE INDEX IF NOT EXISTS wa_messages_chat ON wa_messages (session_id, phone, id)`;
+
+  // WhatsApp login data (Baileys creds and keys), one row per item, per session.
+  await sql`
+    CREATE TABLE IF NOT EXISTS wa_auth (
+      session_id TEXT NOT NULL,
+      key        TEXT NOT NULL,
+      value      TEXT NOT NULL,
+      PRIMARY KEY (session_id, key)
+    )`;
+}
 
 export type MessageRow = {
   id: number;

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { Elysia, t } from "elysia";
 import { authenticate, clientRoutes } from "./clients";
 import { config } from "./config";
-import { db, type MessageRow } from "./db";
+import { migrate, sql, type MessageRow } from "./db";
 import { ApiError } from "./errors";
 import { startScheduler } from "./scheduler";
 import {
@@ -24,7 +24,7 @@ const messageParams = t.Object({ msgId: t.String({ maxLength: 20, pattern: "^[0-
 
 const api = new Elysia({ prefix: "/v1" })
   // Every session route knows who is calling. A client sees only its own sessions.
-  .derive(({ request }) => ({ client: authenticate(request) }))
+  .derive(async ({ request }) => ({ client: await authenticate(request) }))
 
   // ---- Scan / link -------------------------------------------------------
 
@@ -78,12 +78,9 @@ const api = new Elysia({ prefix: "/v1" })
       const s = getSession(params.id, client);
       const phone = normalizePhone(body.to);
       const waId = await sendText(s, phone, body.text);
-      const row = db
-        .query(
-          "INSERT INTO messages (session_id, direction, phone, text, status, wa_message_id, created_at) " +
-            "VALUES (?, 'out', ?, ?, 'sent', ?, ?) RETURNING id",
-        )
-        .get(s.id, phone, body.text, waId, Date.now()) as { id: number };
+      const [row] = (await sql`
+        INSERT INTO wa_messages (session_id, direction, phone, text, status, wa_message_id, created_at)
+        VALUES (${s.id}, 'out', ${phone}, ${body.text}, 'sent', ${waId}, ${Date.now()}) RETURNING id`) as { id: number }[];
       return { id: row.id, status: "sent", phone, wa_message_id: waId };
     },
     {
@@ -99,19 +96,16 @@ const api = new Elysia({ prefix: "/v1" })
 
   .post(
     "/sessions/:id/scheduled-messages",
-    ({ client, params, body }) => {
+    async ({ client, params, body }) => {
       getSession(params.id, client);
       const phone = normalizePhone(body.to);
       const when = Date.parse(body.send_at);
       if (Number.isNaN(when)) throw new ApiError(400, "send_at must be an ISO date, e.g. 2026-12-10T10:30:00+05:30");
       if (when < Date.now() - 60_000) throw new ApiError(400, "send_at must be in the future");
 
-      const row = db
-        .query(
-          "INSERT INTO messages (session_id, direction, phone, text, status, scheduled_for, created_at) " +
-            "VALUES (?, 'out', ?, ?, 'scheduled', ?, ?) RETURNING id",
-        )
-        .get(params.id, phone, body.text, when, Date.now()) as { id: number };
+      const [row] = (await sql`
+        INSERT INTO wa_messages (session_id, direction, phone, text, status, scheduled_for, created_at)
+        VALUES (${params.id}, 'out', ${phone}, ${body.text}, 'scheduled', ${when}, ${Date.now()}) RETURNING id`) as { id: number }[];
       return { id: row.id, status: "scheduled", phone, send_at: new Date(when).toISOString() };
     },
     {
@@ -126,11 +120,9 @@ const api = new Elysia({ prefix: "/v1" })
 
   .get(
     "/sessions/:id/scheduled-messages",
-    ({ client, params }) => {
+    async ({ client, params }) => {
       getSession(params.id, client);
-      return db
-        .query("SELECT * FROM messages WHERE session_id = ? AND status = 'scheduled' ORDER BY scheduled_for")
-        .all(params.id);
+      return sql`SELECT * FROM wa_messages WHERE session_id = ${params.id} AND status = 'scheduled' ORDER BY scheduled_for`;
     },
     { params: sessionParams },
   )
@@ -138,13 +130,13 @@ const api = new Elysia({ prefix: "/v1" })
   /** Cancel a scheduled message. Only works before it is sent, and only for the owning client. */
   .delete(
     "/scheduled-messages/:msgId",
-    ({ client, params }) => {
+    async ({ client, params }) => {
       const id = Number(params.msgId);
-      const message = db.query("SELECT session_id FROM messages WHERE id = ?").get(id) as { session_id: string } | null;
+      const [message] = (await sql`SELECT session_id FROM wa_messages WHERE id = ${id}`) as { session_id: string }[];
       if (!message) throw new ApiError(409, "message is not scheduled (already sent, cancelled or not found)");
       getSession(message.session_id, client); // another client's message looks missing
-      const result = db.run("UPDATE messages SET status = 'cancelled' WHERE id = ? AND status = 'scheduled'", [id]);
-      if (result.changes === 0) throw new ApiError(409, "message is not scheduled (already sent, cancelled or not found)");
+      const cancelled = await sql`UPDATE wa_messages SET status = 'cancelled' WHERE id = ${id} AND status = 'scheduled' RETURNING id`;
+      if (cancelled.length === 0) throw new ApiError(409, "message is not scheduled (already sent, cancelled or not found)");
       return { ok: true };
     },
     { params: messageParams },
@@ -155,17 +147,17 @@ const api = new Elysia({ prefix: "/v1" })
   /** Messages for a session, newest first. Filter by ?phone=, page with ?before=<id>. */
   .get(
     "/sessions/:id/messages",
-    ({ client, params, query }) => {
+    async ({ client, params, query }) => {
       getSession(params.id, client);
       const phone = query.phone ? normalizePhone(query.phone) : null;
       const before = query.before ? Number(query.before) : null;
       const limit = Math.min(Math.max(Number(query.limit) || 50, 1), 200);
-      const rows = db
-        .query<MessageRow, [string, string | null, string | null, number | null, number | null, number]>(
-          "SELECT * FROM messages WHERE session_id = ? AND status != 'scheduled' AND status != 'cancelled' " +
-            "AND (? IS NULL OR phone = ?) AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?",
-        )
-        .all(params.id, phone, phone, before, before, limit);
+      const rows = (await sql`
+        SELECT * FROM wa_messages
+        WHERE session_id = ${params.id} AND status NOT IN ('scheduled', 'cancelled')
+          AND (${phone}::text IS NULL OR phone = ${phone})
+          AND (${before}::integer IS NULL OR id < ${before})
+        ORDER BY id DESC LIMIT ${limit}`) as MessageRow[];
       return rows;
     },
     {
@@ -204,6 +196,7 @@ const app = new Elysia()
   .use(clientRoutes)
   .use(api);
 
+await migrate();
 await restoreSessions();
 startScheduler();
 

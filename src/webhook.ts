@@ -1,6 +1,6 @@
 import pino from "pino";
 import { config } from "./config";
-import { db } from "./db";
+import { sql } from "./db";
 
 const log = pino({ level: process.env.LOG_LEVEL || "info" });
 
@@ -12,9 +12,9 @@ export const ADMIN_CLIENT_ID = "admin";
  * thrown, so WhatsApp work is never blocked by a webhook.
  */
 export async function notifyClient(clientId: string, event: string, data: Record<string, unknown>) {
-  const row = db.query("SELECT webhook_url, webhook_secret FROM clients WHERE id = ?").get(clientId) as
-    | { webhook_url: string; webhook_secret: string }
-    | null;
+  const [row] = (await sql`SELECT webhook_url, webhook_secret FROM wa_clients WHERE id = ${clientId}`) as
+    | { webhook_url: string; webhook_secret: string }[]
+    | [];
   const isAdmin = clientId === ADMIN_CLIENT_ID;
   const url = row?.webhook_url || (isAdmin ? config.crmWebhookUrl : "");
   const secret = row?.webhook_secret || (isAdmin ? config.crmWebhookSecret : "");

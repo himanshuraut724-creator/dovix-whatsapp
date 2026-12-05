@@ -1,17 +1,15 @@
-import fs from "node:fs";
-import path from "node:path";
 import makeWASocket, {
   Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
   jidNormalizedUser,
-  useMultiFileAuthState,
   type WAMessage,
 } from "@whiskeysockets/baileys";
 import pino from "pino";
 import QRCode from "qrcode";
+import { loadAuthState } from "./auth-store";
 import { config } from "./config";
-import { db } from "./db";
+import { sql } from "./db";
 import { ApiError } from "./errors";
 import { notifyClient } from "./webhook";
 
@@ -42,11 +40,13 @@ export type Session = {
 const sessions = new Map<string, Session>();
 let waVersion: Awaited<ReturnType<typeof fetchLatestBaileysVersion>>["version"] | undefined;
 
-const sessionDir = (id: string) => path.join(config.dataDir, "sessions", id);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Writes a session's status. Failures are logged, never thrown into the WhatsApp event loop. */
 function setDbStatus(id: string, status: SessionStatus | "unlinked") {
-  db.run("UPDATE sessions SET status = ? WHERE id = ?", [status, id]);
+  sql`UPDATE wa_sessions SET status = ${status} WHERE id = ${id}`.catch((err) =>
+    log.error({ session: id, err: (err as Error).message }, "could not save session status"),
+  );
 }
 
 function newSession(id: string, clientId: string): Session {
@@ -116,17 +116,15 @@ export async function startSession(id: string, clientId: string, label = ""): Pr
   s.retries = 0;
   s.status = "connecting";
   sessions.set(id, s);
-  db.run(
-    "INSERT INTO sessions (id, client_id, label, status, created_at) VALUES (?, ?, ?, 'connecting', ?) " +
-      "ON CONFLICT(id) DO UPDATE SET status = 'connecting'",
-    [id, clientId, label, Date.now()],
-  );
+  await sql`
+    INSERT INTO wa_sessions (id, client_id, label, status, created_at) VALUES (${id}, ${clientId}, ${label}, 'connecting', ${Date.now()})
+    ON CONFLICT (id) DO UPDATE SET status = 'connecting'`;
   await open(s);
   return s;
 }
 
 async function open(s: Session) {
-  const { state, saveCreds } = await useMultiFileAuthState(sessionDir(s.id));
+  const auth = await loadAuthState(s.id);
   if (!waVersion) {
     try {
       waVersion = (await fetchLatestBaileysVersion()).version;
@@ -137,7 +135,7 @@ async function open(s: Session) {
 
   const sock = makeWASocket({
     ...(waVersion ? { version: waVersion } : {}),
-    auth: state,
+    auth: auth.state,
     logger: baileysLog,
     browser: Browsers.appropriate("Dovix WA"),
     markOnlineOnConnect: false,
@@ -145,7 +143,9 @@ async function open(s: Session) {
   });
   s.sock = sock;
 
-  sock.ev.on("creds.update", saveCreds);
+  sock.ev.on("creds.update", () => {
+    void auth.saveCreds().catch((err) => log.error({ session: s.id, err: (err as Error).message }, "could not save login"));
+  });
 
   sock.ev.on("connection.update", (update) => {
     if (s.sock !== sock || s.stopped) return; // a newer socket replaced this one
@@ -163,7 +163,9 @@ async function open(s: Session) {
       const userId = sock.user?.id;
       s.phone = userId ? jidNormalizedUser(userId).split("@")[0] : "";
       s.name = sock.user?.name ?? "";
-      db.run("UPDATE sessions SET status = 'connected', phone = ? WHERE id = ?", [s.phone, s.id]);
+      sql`UPDATE wa_sessions SET status = 'connected', phone = ${s.phone} WHERE id = ${s.id}`.catch((err) =>
+        log.error({ session: s.id, err: (err as Error).message }, "could not save connected phone"),
+      );
       log.info({ session: s.id }, "WhatsApp session connected");
     }
 
@@ -175,12 +177,12 @@ async function open(s: Session) {
         log.warn({ session: s.id }, "phone unlinked this device - credentials removed");
         s.status = "logged_out";
         setDbStatus(s.id, "logged_out");
-        fs.rmSync(sessionDir(s.id), { recursive: true, force: true });
+        void auth.deleteAll();
         void notifyClient(s.clientId, "session.logged_out", { session_id: s.id });
         return;
       }
 
-      if (!state.creds.registered && code !== DisconnectReason.restartRequired) {
+      if (!auth.state.creds.registered && code !== DisconnectReason.restartRequired) {
         // The QR was not scanned in time. Wait for the caller to ask again (POST /sessions/:id/relink).
         s.status = "closed";
         setDbStatus(s.id, "closed");
@@ -223,12 +225,10 @@ async function onIncoming(s: Session, m: WAMessage) {
   const realJid = jid.endsWith("@lid") && m.key.remoteJidAlt ? m.key.remoteJidAlt : jid;
   const phone = realJid.split("@")[0];
   const waId = m.key.id ?? null;
-  const row = db
-    .query(
-      "INSERT OR IGNORE INTO messages (session_id, direction, phone, text, status, wa_message_id, created_at) " +
-        "VALUES (?, 'in', ?, ?, 'received', ?, ?) RETURNING id",
-    )
-    .get(s.id, phone, text, waId, Date.now()) as { id: number } | null;
+  const [row] = (await sql`
+    INSERT INTO wa_messages (session_id, direction, phone, text, status, wa_message_id, created_at)
+    VALUES (${s.id}, 'in', ${phone}, ${text}, 'received', ${waId}, ${Date.now()})
+    ON CONFLICT DO NOTHING RETURNING id`) as { id: number }[];
   if (!row) return; // duplicate of a message we already have
 
   await notifyClient(s.clientId, "message.received", {
@@ -274,18 +274,17 @@ export async function unlinkSession(id: string, client?: ClientScope) {
     log.warn({ session: id, err: (err as Error).message }, "logout failed - removing local data anyway");
   }
   s.sock?.end(undefined);
-  fs.rmSync(sessionDir(id), { recursive: true, force: true });
   sessions.delete(id);
-  setDbStatus(id, "unlinked");
+  await (await loadAuthState(id)).deleteAll();
+  await sql`UPDATE wa_sessions SET status = 'unlinked' WHERE id = ${id}`;
 }
 
 /** On startup, reconnect every session that was linked before the service restarted. */
 export async function restoreSessions() {
-  const rows = db
-    .query("SELECT id, client_id FROM sessions WHERE status IN ('connected', 'connecting', 'qr')")
-    .all() as { id: string; client_id: string }[];
+  const rows = (await sql`
+    SELECT id, client_id FROM wa_sessions WHERE status IN ('connected', 'connecting', 'qr')`) as { id: string; client_id: string }[];
   for (const { id, client_id } of rows) {
-    if (!fs.existsSync(sessionDir(id))) {
+    if (!(await loadAuthState(id)).hasLogin) {
       setDbStatus(id, "closed");
       continue;
     }

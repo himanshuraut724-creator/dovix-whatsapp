@@ -74,6 +74,32 @@
         </form>
       </section>
 
+      <!-- Edit one company: every field -->
+      <section id="editBox" class="card hidden" style="border-color:#1d6fe0;">
+        <h2>Edit company</h2>
+        <p class="muted">Change any field. Leave the webhook secret blank to keep the saved one. To change the key, use New key.</p>
+        <form id="editForm" class="grid">
+          <input type="hidden" name="client_id" />
+          <label>Company name<input name="name" required minlength="2" maxlength="100" /></label>
+          <label>Requests per minute<input name="rate" type="number" min="1" max="10000" required /></label>
+          <label>Webhook URL<input name="webhook_url" placeholder="https://crm.example.com/webhooks/whatsapp" /></label>
+          <label>Webhook secret <span id="secretState" class="muted"></span><input name="webhook_secret" type="password" autocomplete="off" placeholder="Leave blank to keep" /></label>
+          <label>Status
+            <select name="status" style="padding: 8px 10px; border: 1px solid #c9ced6; border-radius: 8px; font-size: 14px;">
+              <option value="active">Active</option>
+              <option value="disabled">Disabled</option>
+            </select>
+          </label>
+          <div style="grid-column: 1 / -1; display:flex; justify-content:space-between; align-items:center;">
+            <span id="editMsg" class="muted"></span>
+            <span class="actions">
+              <button id="editCancel" type="button">Cancel</button>
+              <button class="primary" type="submit">Save changes</button>
+            </span>
+          </div>
+        </form>
+      </section>
+
       <!-- Companies -->
       <section class="card">
         <div style="display:flex; justify-content:space-between; align-items:center;">
@@ -189,23 +215,40 @@
       } catch (e) { alert(e.message); }
     }
 
-    /** Edits name, webhook URL, webhook secret and limit. Leave the secret blank to keep the saved one. */
-    async function edit(c) {
-      var name = prompt("Company name:", c.name);
-      if (name === null) return;
-      var url = prompt("Webhook URL (where events are sent):", c.webhook_url || "");
-      if (url === null) return;
-      var secret = prompt("Webhook secret (leave blank to keep the saved one):", "");
-      if (secret === null) return;
-      var limit = prompt("Requests per minute:", String(c.rate_limit_per_minute));
-      if (limit === null) return;
-      var body = { name: name.trim(), webhook_url: url.trim(), rate_limit_per_minute: Number(limit) };
-      if (secret.trim()) body.webhook_secret = secret.trim();
-      try {
-        await api("PATCH", "/v1/clients/" + encodeURIComponent(c.id), body);
-        load();
-      } catch (e) { alert(e.message); }
+    /** Opens the edit form with every field of the company filled in. */
+    function edit(c) {
+      var f = $("editForm");
+      f.client_id.value = c.id;
+      f.name.value = c.name;
+      f.rate.value = String(c.rate_limit_per_minute);
+      f.webhook_url.value = c.webhook_url || "";
+      f.webhook_secret.value = "";
+      f.status.value = c.status;
+      $("secretState").textContent = c.webhook_secret_set ? "(saved)" : "(not set)";
+      setMsg($("editMsg"), "", true);
+      $("editBox").classList.remove("hidden");
+      $("editBox").scrollIntoView({ behavior: "smooth" });
     }
+
+    $("editCancel").addEventListener("click", function () { $("editBox").classList.add("hidden"); });
+
+    $("editForm").addEventListener("submit", async function (event) {
+      event.preventDefault();
+      var f = event.target;
+      var body = {
+        name: f.name.value.trim(),
+        rate_limit_per_minute: Number(f.rate.value),
+        webhook_url: f.webhook_url.value.trim(),
+        status: f.status.value
+      };
+      if (f.webhook_secret.value.trim()) body.webhook_secret = f.webhook_secret.value.trim();
+      try {
+        await api("PATCH", "/v1/clients/" + encodeURIComponent(f.client_id.value), body);
+        setMsg($("editMsg"), "Saved.", true);
+        $("editBox").classList.add("hidden");
+        load();
+      } catch (e) { setMsg($("editMsg"), e.message, false); }
+    });
 
     async function setLimit(c) {
       var value = prompt("Requests per minute for " + c.name + ":", String(c.rate_limit_per_minute));

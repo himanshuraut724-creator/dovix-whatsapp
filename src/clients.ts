@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { Elysia, t } from "elysia";
 import { config } from "./config";
-import { db } from "./db";
+import { sql } from "./db";
 import { ApiError } from "./errors";
 import type { ClientScope } from "./sessions";
 import { ADMIN_CLIENT_ID } from "./webhook";
@@ -22,16 +22,12 @@ const safeEqual = (a: string, b: string) => {
 
 const KEY_PREFIX = "dwa_";
 
-function issueKey(clientId: string) {
+async function issueKey(clientId: string) {
   const token = KEY_PREFIX + crypto.randomBytes(24).toString("hex");
   const prefix = token.slice(0, 12);
-  db.run("INSERT INTO client_keys (id, client_id, prefix, token_hash, created_at) VALUES (?, ?, ?, ?, ?)", [
-    crypto.randomUUID(),
-    clientId,
-    prefix,
-    sha256(token),
-    Date.now(),
-  ]);
+  await sql`
+    INSERT INTO wa_client_keys (id, client_id, prefix, token_hash, created_at)
+    VALUES (${crypto.randomUUID()}, ${clientId}, ${prefix}, ${sha256(token)}, ${Date.now()})`;
   return { token, prefix };
 }
 
@@ -56,23 +52,21 @@ export function enforceRateLimit(keyId: string, perMinute: number) {
 /* ---------------- Who is calling ---------------- */
 
 /** The admin token or a client's active key. Anything else is refused. */
-export function authenticate(request: Request): ClientScope {
+export async function authenticate(request: Request): Promise<ClientScope> {
   const bearer = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? null;
   const given = bearer ?? request.headers.get("x-service-token") ?? "";
   if (!given) throw new ApiError(401, "unauthorized");
   if (safeEqual(given, config.token)) return { id: ADMIN_CLIENT_ID, admin: true };
 
-  const row = db
-    .query(
-      "SELECT k.id AS key_id, c.id AS client_id, c.status AS status, c.rate_limit AS rate_limit " +
-        "FROM client_keys k JOIN clients c ON c.id = k.client_id " +
-        "WHERE k.token_hash = ? AND k.revoked_at IS NULL",
-    )
-    .get(sha256(given)) as { key_id: string; client_id: string; status: string; rate_limit: number } | null;
+  const [row] = (await sql`
+    SELECT k.id AS key_id, c.id AS client_id, c.status AS status, c.rate_limit AS rate_limit
+    FROM wa_client_keys k JOIN wa_clients c ON c.id = k.client_id
+    WHERE k.token_hash = ${sha256(given)} AND k.revoked_at IS NULL`) as
+    { key_id: string; client_id: string; status: string; rate_limit: number }[];
   if (!row) throw new ApiError(401, "unauthorized");
   if (row.status !== "active") throw new ApiError(403, "this API client is disabled");
   enforceRateLimit(row.key_id, row.rate_limit);
-  db.run("UPDATE client_keys SET last_used_at = ? WHERE id = ?", [Date.now(), row.key_id]);
+  await sql`UPDATE wa_client_keys SET last_used_at = ${Date.now()} WHERE id = ${row.key_id}`;
   return { id: row.client_id, admin: false };
 }
 
@@ -82,18 +76,27 @@ function requireAdmin(client: ClientScope) {
 
 /* ---------------- Admin routes ---------------- */
 
-type ClientRow = { id: string; name: string; status: string; webhook_url: string; rate_limit: number; created_at: number };
+type ClientRow = {
+  id: string;
+  name: string;
+  status: string;
+  webhook_url: string;
+  webhook_secret: string;
+  rate_limit: number;
+  created_at: number;
+};
 
-function clientView(row: ClientRow) {
-  const keys = db
-    .query("SELECT prefix, last_used_at FROM client_keys WHERE client_id = ? AND revoked_at IS NULL ORDER BY created_at DESC")
-    .all(row.id) as { prefix: string; last_used_at: number | null }[];
+async function clientView(row: ClientRow) {
+  const keys = (await sql`
+    SELECT prefix, last_used_at FROM wa_client_keys
+    WHERE client_id = ${row.id} AND revoked_at IS NULL ORDER BY created_at DESC`) as { prefix: string; last_used_at: number | null }[];
   const lastUsed = keys.reduce<number | null>((latest, k) => (k.last_used_at && (!latest || k.last_used_at > latest) ? k.last_used_at : latest), null);
   return {
     id: row.id,
     name: row.name,
     status: row.status,
     webhook_url: row.webhook_url,
+    webhook_secret_set: Boolean(row.webhook_secret),
     rate_limit_per_minute: row.rate_limit,
     created_at: new Date(row.created_at).toISOString(),
     active_keys: keys.length,
@@ -102,8 +105,8 @@ function clientView(row: ClientRow) {
   };
 }
 
-function getClient(id: string): ClientRow {
-  const row = db.query("SELECT * FROM clients WHERE id = ?").get(id) as ClientRow | null;
+async function getClient(id: string): Promise<ClientRow> {
+  const [row] = (await sql`SELECT * FROM wa_clients WHERE id = ${id}`) as ClientRow[];
   if (!row) throw new ApiError(404, "client not found");
   return row;
 }
@@ -112,21 +115,19 @@ const clientParams = t.Object({ id: t.String({ maxLength: 64 }) });
 
 /** Mounted under /v1. Every route here is admin only: clients cannot manage clients. */
 export const clientRoutes = new Elysia({ prefix: "/v1" })
-  .derive(({ request }) => ({ client: authenticate(request) }))
+  .derive(async ({ request }) => ({ client: await authenticate(request) }))
 
   /** Creates a client and its first key. The key is returned once. */
   .post(
     "/clients",
-    ({ client, body }) => {
+    async ({ client, body }) => {
       requireAdmin(client);
       const id = crypto.randomUUID();
       const name = body.name.trim();
-      // The legacy token_hash column is unused now; keys live in client_keys.
-      db.run(
-        "INSERT INTO clients (id, name, token_hash, webhook_url, webhook_secret, status, rate_limit, created_at) VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",
-        [id, name, crypto.randomUUID(), body.webhook_url ?? "", body.webhook_secret ?? "", body.rate_limit_per_minute ?? 60, Date.now()],
-      );
-      const key = issueKey(id);
+      await sql`
+        INSERT INTO wa_clients (id, name, webhook_url, webhook_secret, status, rate_limit, created_at)
+        VALUES (${id}, ${name}, ${body.webhook_url ?? ""}, ${body.webhook_secret ?? ""}, 'active', ${body.rate_limit_per_minute ?? 60}, ${Date.now()})`;
+      const key = await issueKey(id);
       return { id, name, token: key.token, key_prefix: key.prefix, note: "Save this key now. It cannot be shown again." };
     },
     {
@@ -139,28 +140,26 @@ export const clientRoutes = new Elysia({ prefix: "/v1" })
     },
   )
 
-  .get("/clients", ({ client }) => {
+  .get("/clients", async ({ client }) => {
     requireAdmin(client);
-    const rows = db.query("SELECT * FROM clients ORDER BY created_at").all() as ClientRow[];
-    return rows.map(clientView);
+    const rows = (await sql`SELECT * FROM wa_clients ORDER BY created_at`) as ClientRow[];
+    return Promise.all(rows.map(clientView));
   })
 
-  /** Change name, webhook, rate limit, or switch a client on or off with status. */
+  /** Change any field: name, webhook URL, webhook secret (omit to keep), rate limit, and status. */
   .patch(
     "/clients/:id",
-    ({ client, params, body }) => {
+    async ({ client, params, body }) => {
       requireAdmin(client);
-      const current = getClient(params.id);
-      const secret = (db.query("SELECT webhook_secret FROM clients WHERE id = ?").get(params.id) as { webhook_secret: string }).webhook_secret;
-      db.run("UPDATE clients SET name = ?, webhook_url = ?, webhook_secret = ?, rate_limit = ?, status = ? WHERE id = ?", [
-        body.name?.trim() || current.name,
-        body.webhook_url ?? current.webhook_url,
-        body.webhook_secret ?? secret,
-        body.rate_limit_per_minute ?? current.rate_limit,
-        body.status ?? current.status,
-        params.id,
-      ]);
-      return clientView(getClient(params.id));
+      const current = await getClient(params.id);
+      await sql`
+        UPDATE wa_clients SET name = ${body.name?.trim() || current.name},
+          webhook_url = ${body.webhook_url ?? current.webhook_url},
+          webhook_secret = ${body.webhook_secret ?? current.webhook_secret},
+          rate_limit = ${body.rate_limit_per_minute ?? current.rate_limit},
+          status = ${body.status ?? current.status}
+        WHERE id = ${params.id}`;
+      return clientView(await getClient(params.id));
     },
     {
       params: clientParams,
@@ -177,11 +176,11 @@ export const clientRoutes = new Elysia({ prefix: "/v1" })
   /** Makes a new key and revokes every older key of the client. Returns the new key once. */
   .post(
     "/clients/:id/rotate",
-    ({ client, params }) => {
+    async ({ client, params }) => {
       requireAdmin(client);
-      getClient(params.id);
-      db.run("UPDATE client_keys SET revoked_at = ? WHERE client_id = ? AND revoked_at IS NULL", [Date.now(), params.id]);
-      const key = issueKey(params.id);
+      await getClient(params.id);
+      await sql`UPDATE wa_client_keys SET revoked_at = ${Date.now()} WHERE client_id = ${params.id} AND revoked_at IS NULL`;
+      const key = await issueKey(params.id);
       return { token: key.token, key_prefix: key.prefix, note: "Save this key now. The old key no longer works." };
     },
     { params: clientParams },
@@ -190,10 +189,10 @@ export const clientRoutes = new Elysia({ prefix: "/v1" })
   /** Deletes the client and all its keys. Its sessions stay linked until the admin unlinks them. */
   .delete(
     "/clients/:id",
-    ({ client, params }) => {
+    async ({ client, params }) => {
       requireAdmin(client);
-      db.run("DELETE FROM client_keys WHERE client_id = ?", [params.id]);
-      db.run("DELETE FROM clients WHERE id = ?", [params.id]);
+      await sql`DELETE FROM wa_client_keys WHERE client_id = ${params.id}`;
+      await sql`DELETE FROM wa_clients WHERE id = ${params.id}`;
       return { ok: true };
     },
     { params: clientParams },
