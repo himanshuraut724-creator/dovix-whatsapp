@@ -205,7 +205,9 @@ async function onIncoming(s: Session, m: WAMessage) {
   const text = m.message?.conversation || m.message?.extendedTextMessage?.text;
   if (!text) return; // media-only messages are not stored yet
 
-  const phone = jid.split("@")[0];
+  // Newer accounts can arrive as a @lid id (not the phone number); Baileys gives the real number in remoteJidAlt.
+  const realJid = jid.endsWith("@lid") && m.key.remoteJidAlt ? m.key.remoteJidAlt : jid;
+  const phone = realJid.split("@")[0];
   const waId = m.key.id ?? null;
   const row = db
     .query(
